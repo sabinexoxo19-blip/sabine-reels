@@ -1,4 +1,4 @@
-"""Publie sur Instagram le Reel suivant de cola.json.
+"""Publie sur Instagram le Reel suivant de cola_livre.json (les Reels datés attendent leur jour).
 
 Variables de entorno:
   IG_TOKEN        token de larga duración (API de Instagram con inicio de sesión de Instagram)
@@ -108,17 +108,35 @@ def main():
     with open(COLA, encoding="utf-8") as f:
         cola = json.load(f)
 
-    pendientes = [p for p in cola if not p.get("publicado")]
+    dry = os.environ.get("DRY_RUN") == "1"
+    # Reels datés (champ « jour », AAAA-MM-JJ, heure de Paris) : jamais publiés avant leur jour ;
+    # ceux d'un jour déjà passé sont marqués « saute » (un Reel de Noël ne sort pas en janvier).
+    aujourdhui = datetime.now(timezone.utc).astimezone(PARIS).date().isoformat()
+    attente = [p for p in cola if not p.get("publicado") and not p.get("saute")]
+    sautes = [p for p in attente if p.get("jour") and p["jour"] < aujourdhui]
+    if sautes:
+        print("Reels sautés (jour passé) : " + ", ".join(p["archivo"] for p in sautes))
+        if not dry:
+            for p in sautes:
+                p["saute"] = True
+            with open(COLA, "w", encoding="utf-8") as f:
+                json.dump(cola, f, ensure_ascii=False, indent=2)
+    pendientes = [p for p in attente if p not in sautes and (not p.get("jour") or p["jour"] <= aujourdhui)]
+    a_venir = [p for p in attente if p.get("jour") and p["jour"] > aujourdhui]
+    if not pendientes:
+        if a_venir:
+            prochain = min(a_venir, key=lambda p: p["jour"])
+            print(f"Rien à publier aujourd'hui ; prochain Reel le {prochain['jour']} ({prochain['archivo']}).")
+        else:
+            print("::warning::La file est vide : il faut ajouter de nouveaux Reels.")
+        return
     if os.environ.get("AUTO") == "1":
         ok, raison = faut_il_publier(cola, datetime.now(timezone.utc))
         print(f"Réveil automatique : {raison}.")
         if not ok:
             return
-    if not pendientes:
-        sys.exit("La file est vide : les 101 vérités sont publiées. Il faut ajouter de nouveaux Reels.")
     post = pendientes[0]
     url_video = f"{base_url()}/posts/{post['archivo']}"
-    dry = os.environ.get("DRY_RUN") == "1"
 
     print(f"Suivant : {post['archivo']} ({len(pendientes)} en attente)")
     print(f"Vidéo : {url_video}")
