@@ -1,4 +1,4 @@
-"""Publie sur YouTube (Shorts) la vidéo suivante de cola_youtube.json.
+"""Publie sur YouTube (Shorts) la vidéo suivante de cola_youtube.json (les Shorts datés attendent leur jour, un par jour).
 
 Même réveil que les Reels (toutes les 30 min) ; ne publie qu'aux créneaux ci-dessous (heure de Paris).
 Secrets GitHub : YT_CLIENT_ID, YT_CLIENT_SECRET, YT_REFRESH_TOKEN.
@@ -61,7 +61,25 @@ def main():
         print("YouTube : pas de file cola_youtube.json, rien à faire.")
         return
     cola = json.load(open(COLA, encoding="utf-8"))
-    attente = [p for p in cola if not p.get("publie")]
+    dry = os.environ.get("DRY_RUN") == "1"
+    # Shorts datés (champ « jour », heure de Paris) : jamais avant leur jour, un seul par jour,
+    # et ceux d'un jour passé sont marqués « saute » (un Short de Noël ne sort pas en janvier).
+    aujourdhui = datetime.now(timezone.utc).astimezone(PARIS).date().isoformat()
+    attente = [p for p in cola if not p.get("publie") and not p.get("saute")]
+    sautes = [p for p in attente if p.get("jour") and p["jour"] < aujourdhui]
+    if sautes:
+        print("YouTube — Shorts sautés (jour passé) : " + ", ".join(p["archivo"] for p in sautes))
+        if not dry:
+            for p in sautes:
+                p["saute"] = True
+            json.dump(cola, open(COLA, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+    deja = {p["jour"] for p in cola if p.get("jour") and p.get("publie")}
+    a_venir = [p for p in attente if p.get("jour") and p["jour"] > aujourdhui]
+    attente = [p for p in attente if p not in sautes and p not in a_venir and p.get("jour") not in deja]
+    if not attente and a_venir:
+        prochain = min(a_venir, key=lambda p: p["jour"])
+        print(f"YouTube : rien à publier aujourd'hui ; prochain Short le {prochain['jour']} ({prochain['archivo']}).")
+        return
     if os.environ.get("AUTO") == "1":
         ok, raison = faut_il(cola, datetime.now(timezone.utc))
         print(f"YouTube — réveil automatique : {raison}.")
@@ -79,7 +97,7 @@ def main():
         print("::warning::YouTube : les clés YT_… ne sont pas encore installées, on passe.")
         return
     acces = jeton()                      # vérifie aussi que les 3 clés sont bonnes
-    if os.environ.get("DRY_RUN") == "1":
+    if dry:
         print("Clés YouTube valides ✔\nESSAI YouTube : rien n'est publié.")
         return
 
