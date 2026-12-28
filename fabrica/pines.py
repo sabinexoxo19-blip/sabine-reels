@@ -1,8 +1,13 @@
-"""Fabrique les épingles Pinterest (pines/NNNN.jpg) et les fichiers CSV d'import en bloc
+"""Fabrique les épingles Pinterest et les fichiers CSV d'import en bloc
 (Pinterest → Créer → Créer des épingles en bloc).
 
-Usage :  python3 pines.py --base https://utilisateur.github.io/depot [--inicio 2026-10-10] [--prueba]
-         --prueba : 3 épingles seulement, dans pinterest_prueba.csv
+Par défaut (lot « livre ouvert », décembre 2026) : une épingle par Reel « livre ouvert » (r001 à r101),
+tirée de sa miniature (livre ouvert, vérité surlignée), recadrée en 2:3 dans pines/L001.jpg…,
+et les fichiers pinterest_livre_mois1.csv, pinterest_livre_mois2.csv…
+
+Usage :  python3 pines.py --base https://utilisateur.github.io/depot [--inicio 2026-12-29] [--prueba]
+         --prueba : 3 épingles seulement, dans pinterest_livre_prueba.csv
+         --ancien : l'ancien lot (120 épingles dessinées, pines/0001.jpg…, pinterest_mois*.csv)
 """
 import argparse
 import csv
@@ -96,7 +101,10 @@ def main():
     ap.add_argument("--base", required=True)
     ap.add_argument("--inicio", default="")
     ap.add_argument("--prueba", action="store_true")
+    ap.add_argument("--ancien", action="store_true")
     a = ap.parse_args()
+    if not a.ancien:
+        return livre_ouvert(a)
     debut = date.fromisoformat(a.inicio) if a.inicio else date.today() + timedelta(days=1)
 
     os.makedirs(DOSSIER, exist_ok=True)
@@ -138,6 +146,104 @@ def main():
             w.writeheader()
             w.writerows(groupe)
         print(nom, len(groupe), "épingles, du", groupe[0]["Publish date"], "au", groupe[-1]["Publish date"], "(UTC)")
+
+
+# ---------- lot « livre ouvert » ----------
+
+def ecrire_csv(nom, lignes):
+    with open(os.path.join(RAIZ, nom), "w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=list(lignes[0].keys()))
+        w.writeheader()
+        w.writerows(lignes)
+    print(nom, len(lignes), "épingles, du", lignes[0]["Publish date"], "au", lignes[-1]["Publish date"], "(UTC)")
+
+
+def epingle_livre(miniature, destino):
+    """Miniature 1080×1920 du Reel → épingle 1000×1500 (2:3), centrée sur la page du livre."""
+    from PIL import Image
+    im = Image.open(miniature).convert("RGB")
+    w, h = im.size
+    hauteur = round(w * 3 / 2)
+    haut = max(0, (h - hauteur) // 2)
+    im.crop((0, haut, w, haut + hauteur)).resize((1000, 1500), Image.LANCZOS).save(
+        destino, "JPEG", quality=88, optimize=True)
+
+
+def blocs(leyenda):
+    return [b.strip() for b in leyenda.split("\n\n") if b.strip()]
+
+
+def tableau_livre(n, texte):
+    if MOTS_ANXIETE.search(texte):
+        return "anxiete"
+    if MOTS_QUOTIDIEN.search(texte):
+        return "quotidien"
+    return ["hyper", "citations"][n % 2]
+
+
+def titre_livre(accroche, cle):
+    h = sans_emoji(accroche)
+    phrase = re.split(r"(?<=[.!?])\s", h, maxsplit=1)[0].rstrip(".")
+    t = f"{TABLEAUX[cle][1]} : {phrase}".replace("'", "’")
+    return t if len(t) <= 100 else t[:97].rsplit(" ", 1)[0] + "…"
+
+
+def description_livre(post):
+    b = blocs(post["leyenda"])
+    corps = " ".join(sans_emoji(x) for x in b[:2]).replace("'", "’")
+    sante = " Ce livre ne remplace pas l’accompagnement d’un professionnel de santé." \
+        if "professionnel de santé" in post["leyenda"] else ""
+    d = (f"{corps} Vérité {post['verite']} du livre {LIVRE}, pour celles et ceux qu’on a toujours "
+         f"trouvés « trop ». Enregistre-la pour les jours où tu en as besoin.{sante} "
+         f"Image créée par IA, page réelle du livre.")
+    d = d.replace("'", "’")
+    if len(d) > 500:            # on raccourcit le corps, jamais les mentions de la fin
+        fin = d[len(corps):]
+        d = corps[:500 - len(fin) - 1].rsplit(" ", 1)[0] + "…" + fin
+    return d
+
+
+def livre_ouvert(a):
+    import json
+    with open(os.path.join(RAIZ, "cola_livre.json"), encoding="utf-8") as fh:
+        posts = [p for p in json.load(fh) if p["archivo"].startswith("r")]
+    if a.prueba:
+        posts = posts[:3]
+    debut = date.fromisoformat(a.inicio) if a.inicio else date.today() + timedelta(days=1)
+    os.makedirs(DOSSIER, exist_ok=True)
+
+    lignes = []
+    for n, post in enumerate(posts):
+        num = post["archivo"][1:4]                               # r001.mp4 -> 001
+        miniature = os.path.join(RAIZ, "miniatures", f"r{num}.jpg")
+        image = os.path.join(DOSSIER, f"L{num}.jpg")
+        if not os.path.exists(image):
+            epingle_livre(miniature, image)
+        accroche = blocs(post["leyenda"])[0]
+        cle = tableau_livre(n, accroche)
+        jour = debut + timedelta(days=n // len(HEURES))
+        h, m = HEURES[n % len(HEURES)]
+        lignes.append({
+            "Title": titre_livre(accroche, cle),
+            "Media URL": f"{a.base.rstrip('/')}/pines/L{num}.jpg",
+            "Pinterest board": TABLEAUX[cle][0],
+            "Thumbnail": "",
+            "Description": description_livre(post),
+            "Link": f"{LIEN}/ref=pinl_{num}",                  # un lien différent par épingle, et des anciennes
+            "Publish date": date_utc(jour, h, m),
+            "Keywords": TABLEAUX[cle][2],
+        })
+
+    if a.prueba:
+        ecrire_csv("pinterest_livre_prueba.csv", lignes)
+        return
+    essai = os.path.join(RAIZ, "pinterest_livre_prueba.csv")
+    if os.path.exists(essai):
+        with open(essai, encoding="utf-8") as fh:
+            deja = {r["Link"] for r in csv.DictReader(fh)}
+        lignes = [l for l in lignes if l["Link"] not in deja]
+    for g_i, k in enumerate(range(0, len(lignes), PAR_CSV), start=1):
+        ecrire_csv(f"pinterest_livre_mois{g_i}.csv", lignes[k:k + PAR_CSV])
 
 
 if __name__ == "__main__":
