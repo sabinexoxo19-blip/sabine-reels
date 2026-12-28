@@ -1,5 +1,9 @@
 """Publie sur Instagram le Reel suivant de cola_livre.json (les Reels datés attendent leur jour).
 
+Quand la file est vide, le robot tourne en boucle : il republie les Reels « livre ouvert » (r001 à r101),
+toujours celui dont la dernière publication est la plus ancienne. Les Reels datés (fêtes) ne reviennent
+jamais. Chaque rediffusion est notée dans le champ « rediffusions » du Reel.
+
 Variables de entorno:
   IG_TOKEN        token de larga duración (API de Instagram con inicio de sesión de Instagram)
   BASE_URL        dirección pública de la web del repositorio (por defecto: https://<usuario>.github.io/<repo>)
@@ -30,6 +34,26 @@ RETARD_MAX = timedelta(hours=2)     # créneau manqué depuis plus longtemps : o
 ECART_MIN = timedelta(hours=2)      # jamais deux Reels à moins de 2 h d'écart
 
 
+def date_utc(texte):
+    return datetime.strptime(texte, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
+
+def dates_publication(post):
+    """Toutes les dates où ce Reel est sorti : première publication puis rediffusions."""
+    dates = [post["publicado"]] if post.get("publicado") else []
+    return dates + [r["date"] for r in post.get("rediffusions", [])]
+
+
+def a_rediffuser(cola):
+    """Reel à republier quand la file est vide : un Reel « livre ouvert » sans date imposée,
+    déjà publié, dont la dernière sortie est la plus ancienne."""
+    candidats = [p for p in cola if p.get("publicado") and not p.get("jour") and not p.get("saute")
+                 and p["archivo"].startswith("r")]
+    if not candidats:
+        return None
+    return min(candidats, key=lambda p: (max(dates_publication(p)), p["archivo"]))
+
+
 def creneau_courant(maintenant):
     """Dernier créneau passé (heure de Paris) avant « maintenant »."""
     m = maintenant.astimezone(PARIS)
@@ -46,8 +70,7 @@ def faut_il_publier(cola, maintenant):
     if os.path.exists(COLA_ANCIENNE):          # la dernière publication peut venir de l'ancienne file
         with open(COLA_ANCIENNE, encoding="utf-8") as f:
             tous += json.load(f)
-    dates = [datetime.strptime(p["publicado"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-             for p in tous if p.get("publicado")]
+    dates = [date_utc(d) for p in tous for d in dates_publication(p)]
     derniere = max(dates) if dates else None
     creneau = creneau_courant(maintenant)
     if derniere and derniere >= creneau:
@@ -94,9 +117,13 @@ def comprobar_url(url):
         return False
 
 
-def marcar(cola, post, media_id):
-    post["publicado"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    post["media_id"] = media_id
+def marcar(cola, post, media_id, rediffusion=False):
+    maintenant = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if rediffusion:
+        post.setdefault("rediffusions", []).append({"date": maintenant, "media_id": media_id})
+    else:
+        post["publicado"] = maintenant
+        post["media_id"] = media_id
     with open(COLA, "w", encoding="utf-8") as f:
         json.dump(cola, f, ensure_ascii=False, indent=2)
 
@@ -123,13 +150,18 @@ def main():
                 json.dump(cola, f, ensure_ascii=False, indent=2)
     pendientes = [p for p in attente if p not in sautes and (not p.get("jour") or p["jour"] <= aujourdhui)]
     a_venir = [p for p in attente if p.get("jour") and p["jour"] > aujourdhui]
+    rediffusion = False
     if not pendientes:
         if a_venir:
             prochain = min(a_venir, key=lambda p: p["jour"])
             print(f"Rien à publier aujourd'hui ; prochain Reel le {prochain['jour']} ({prochain['archivo']}).")
-        else:
-            print("::warning::La file est vide : il faut ajouter de nouveaux Reels.")
-        return
+            return
+        post_boucle = a_rediffuser(cola)
+        if not post_boucle:
+            print("::warning::La file est vide et aucun Reel ne peut être republié.")
+            return
+        rediffusion = True
+        pendientes = [post_boucle]
     if os.environ.get("AUTO") == "1":
         ok, raison = faut_il_publier(cola, datetime.now(timezone.utc))
         print(f"Réveil automatique : {raison}.")
@@ -138,7 +170,12 @@ def main():
     post = pendientes[0]
     url_video = f"{base_url()}/posts/{post['archivo']}"
 
-    print(f"Suivant : {post['archivo']} ({len(pendientes)} en attente)")
+    if rediffusion:
+        n = len(post.get("rediffusions", [])) + 1
+        print(f"File vide : rediffusion n° {n} de {post['archivo']} "
+              f"(dernière sortie le {max(dates_publication(post))[:10]})")
+    else:
+        print(f"Suivant : {post['archivo']} ({len(pendientes)} en attente)")
     print(f"Vidéo : {url_video}")
     print("Légende :\n" + post["leyenda"])
     if not comprobar_url(url_video):
@@ -157,7 +194,7 @@ def main():
     for m in recientes.get("data", []):
         if (m.get("caption") or "").strip() == post["leyenda"].strip():
             print("Déjà publié (anti-doublon) : on le note et on s'arrête.")
-            marcar(cola, post, m["id"])
+            marcar(cola, post, m["id"], rediffusion)
             return
 
     # 1. contenedor del Reel
@@ -181,10 +218,11 @@ def main():
     # 3. publicar
     pub = llamar("POST", f"{ig_id}/media_publish", creation_id=cid, access_token=token)
     print(f"Publié sur @{yo.get('username')} : media {pub['id']}")
-    marcar(cola, post, pub["id"])
+    marcar(cola, post, pub["id"], rediffusion)
 
-    if len(pendientes) - 1 < AVISO_COLA_BAJA:
-        print(f"::warning::Il reste {len(pendientes) - 1} Reels dans la file.")
+    if not rediffusion and len(pendientes) - 1 < AVISO_COLA_BAJA:
+        print(f"::warning::Il reste {len(pendientes) - 1} Reels dans la file ; "
+              "ensuite le robot republiera les Reels « livre ouvert » en boucle.")
 
 
 if __name__ == "__main__":
